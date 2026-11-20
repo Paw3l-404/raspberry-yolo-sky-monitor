@@ -9,21 +9,28 @@ Stan i zapis etykiet są w logic.LabelAppLogic.
 
 from __future__ import annotations
 
+import json
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageEnhance, ImageTk
 
-from logic import CLASSES, LabelAppLogic, LabelClass
-
-CLASS_COLORS = {
-    "meteor": "#f59e0b",
-    "satelita": "#34d399",
-    "flara satelitarna": "#38bdf8",
-    "samolot": "#fb7185",
-    "niezidentyfikowane": "#c084fc",
-}
+from logic import (
+    CLASSES,
+    CLASS_COLORS,
+    LabelAppLogic,
+    LabelClass,
+    NightAssignment,
+    NightStats,
+    apply_classes,
+    discover_night_folders,
+    load_night_stats,
+    load_settings,
+    random_night_assignments,
+    reset_classes_to_default,
+    save_settings,
+)
 
 
 class LabelAppGui:
@@ -50,9 +57,14 @@ class LabelAppGui:
         self._contrast = 1.35  # lekko podbite dla ciemnych stacków
         self._blink_peer = tk.StringVar(value="prev")  # prev|next
         self._blink_on = False
+        self._class_key_binds: list[str] = []
+
+        load_settings()
+        self.logic.ensure_active_class()
 
         self._build()
         self._bind_keys()
+        self._rebuild_class_ui()
         self.refresh()
 
     # --- budowa UI ----------------------------------------------------------
@@ -66,6 +78,12 @@ class LabelAppGui:
             side=tk.LEFT, padx=(6, 0)
         )
         ttk.Button(top, text="Ułóż zbiór…", command=self.on_build_dataset).pack(
+            side=tk.LEFT, padx=(6, 0)
+        )
+        ttk.Button(
+            top, text="Zbiór z nocy…", command=self.on_build_dataset_nights
+        ).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(top, text="Ustawienia…", command=self.on_settings).pack(
             side=tk.LEFT, padx=(6, 0)
         )
         ttk.Button(top, text="Zoom −", command=lambda: self._bump_zoom(1 / 1.25)).pack(
@@ -108,15 +126,11 @@ class LabelAppGui:
         self.file_list.bind("<<ListboxSelect>>", self.on_list_select)
 
         ttk.Label(left, text="Klasa etykiety").pack(anchor=tk.W)
-        self.class_var = tk.StringVar(value="meteor")
-        for cid, name, key in CLASSES:
-            ttk.Radiobutton(
-                left,
-                text=f"{key}. {name}",
-                value=cid,
-                variable=self.class_var,
-                command=self.on_class_change,
-            ).pack(anchor=tk.W)
+        self.class_var = tk.StringVar(
+            value=self.logic.active_class or (CLASSES[0][0] if CLASSES else "")
+        )
+        self.class_frame = ttk.Frame(left)
+        self.class_frame.pack(anchor=tk.W, fill=tk.X)
 
         btns = ttk.Frame(left)
         btns.pack(fill=tk.X, pady=8)
@@ -222,8 +236,207 @@ class LabelAppGui:
         self.root.bind("<BackSpace>", lambda _e: self.on_undo_box())
         self.root.bind("<space>", self._blink_press)
         self.root.bind("<KeyRelease-space>", self._blink_release)
+        self._bind_class_keys()
+
+    def _bind_class_keys(self) -> None:
+        for key in self._class_key_binds:
+            self.root.unbind(key)
+        self._class_key_binds = []
         for cid, _name, key in CLASSES:
             self.root.bind(key, lambda _e, c=cid: self._set_class(c))
+            self._class_key_binds.append(key)
+
+    def _rebuild_class_ui(self) -> None:
+        for child in self.class_frame.winfo_children():
+            child.destroy()
+        self.logic.ensure_active_class()
+        if not CLASSES:
+            ttk.Label(self.class_frame, text="(brak klas — ustawienia)").pack(anchor=tk.W)
+            return
+        if self.class_var.get() not in {cid for cid, _n, _k in CLASSES}:
+            self.class_var.set(self.logic.active_class)
+        for cid, name, key in CLASSES:
+            ttk.Radiobutton(
+                self.class_frame,
+                text=f"{key}. {name}",
+                value=cid,
+                variable=self.class_var,
+                command=self.on_class_change,
+            ).pack(anchor=tk.W)
+        self.logic.set_active_class(self.class_var.get())
+        self._bind_class_keys()
+
+    def on_settings(self) -> None:
+        self._settings_window()
+
+    def _settings_window(self) -> None:
+        win = tk.Toplevel(self.root)
+        win.title("Ustawienia — klasy")
+        win.transient(self.root)
+        win.grab_set()
+        win.minsize(640, 420)
+        win.geometry("720x480")
+
+        ttk.Label(
+            win,
+            text="Klasy etykiet (id, nazwa, skrót 1 znak). Obowiązują po „Zapisz”.",
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor=tk.W, padx=12, pady=(12, 6))
+
+        cols = ("id", "name", "shortcut", "color")
+        tree = ttk.Treeview(win, columns=cols, show="headings", height=12)
+        tree.heading("id", text="id")
+        tree.heading("name", text="nazwa")
+        tree.heading("shortcut", text="skrót")
+        tree.heading("color", text="kolor")
+        tree.column("id", width=180)
+        tree.column("name", width=180)
+        tree.column("shortcut", width=60, anchor=tk.CENTER)
+        tree.column("color", width=90, anchor=tk.CENTER)
+        tree.pack(fill=tk.BOTH, expand=True, padx=12, pady=4)
+
+        def refill() -> None:
+            tree.delete(*tree.get_children())
+            for cid, name, key in CLASSES:
+                tree.insert(
+                    "",
+                    tk.END,
+                    values=(cid, name, key, CLASS_COLORS.get(cid, "#ffffff")),
+                )
+
+        refill()
+
+        form = ttk.Frame(win, padding=(12, 4))
+        form.pack(fill=tk.X)
+        id_var = tk.StringVar()
+        name_var = tk.StringVar()
+        key_var = tk.StringVar()
+        color_var = tk.StringVar(value="#94a3b8")
+        ttk.Label(form, text="id").grid(row=0, column=0, sticky=tk.W)
+        ttk.Entry(form, textvariable=id_var, width=22).grid(row=0, column=1, padx=4)
+        ttk.Label(form, text="nazwa").grid(row=0, column=2, sticky=tk.W)
+        ttk.Entry(form, textvariable=name_var, width=18).grid(row=0, column=3, padx=4)
+        ttk.Label(form, text="skrót").grid(row=0, column=4, sticky=tk.W)
+        ttk.Entry(form, textvariable=key_var, width=4).grid(row=0, column=5, padx=4)
+        ttk.Label(form, text="kolor").grid(row=0, column=6, sticky=tk.W)
+        ttk.Entry(form, textvariable=color_var, width=10).grid(row=0, column=7, padx=4)
+
+        def selected_index() -> int | None:
+            sel = tree.selection()
+            if not sel:
+                return None
+            return tree.index(sel[0])
+
+        def on_select(_e=None) -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            vals = tree.item(sel[0], "values")
+            id_var.set(vals[0])
+            name_var.set(vals[1])
+            key_var.set(vals[2])
+            color_var.set(vals[3])
+
+        tree.bind("<<TreeviewSelect>>", on_select)
+
+        def current_rows() -> list[dict]:
+            rows = []
+            for iid in tree.get_children():
+                v = tree.item(iid, "values")
+                rows.append(
+                    {"id": v[0], "name": v[1], "shortcut": v[2], "color": v[3]}
+                )
+            return rows
+
+        def add_row() -> None:
+            cid = id_var.get().strip()
+            if not cid:
+                messagebox.showwarning("Klasa", "Podaj id klasy.", parent=win)
+                return
+            name = name_var.get().strip() or cid
+            key = key_var.get().strip() or str(len(tree.get_children()) + 1)
+            color = color_var.get().strip() or "#94a3b8"
+            tree.insert("", tk.END, values=(cid, name, key, color))
+
+        def update_row() -> None:
+            sel = tree.selection()
+            if not sel:
+                messagebox.showinfo("Klasa", "Zaznacz wiersz do zmiany.", parent=win)
+                return
+            tree.item(
+                sel[0],
+                values=(
+                    id_var.get().strip(),
+                    name_var.get().strip() or id_var.get().strip(),
+                    key_var.get().strip(),
+                    color_var.get().strip() or "#94a3b8",
+                ),
+            )
+
+        def remove_row() -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            for iid in sel:
+                tree.delete(iid)
+
+        def move(delta: int) -> None:
+            idx = selected_index()
+            if idx is None:
+                return
+            kids = list(tree.get_children())
+            new_i = idx + delta
+            if new_i < 0 or new_i >= len(kids):
+                return
+            tree.move(kids[idx], "", new_i)
+
+        def save_and_close() -> None:
+            rows = current_rows()
+            try:
+                apply_classes(rows)
+                save_settings()
+            except ValueError as exc:
+                messagebox.showerror("Klasy", str(exc), parent=win)
+                return
+            self._rebuild_class_ui()
+            self.refresh_images()
+            win.destroy()
+            messagebox.showinfo(
+                "Zapisano",
+                f"Zapisano {len(CLASSES)} klas do settings.json",
+            )
+
+        def restore_defaults() -> None:
+            if not messagebox.askyesno(
+                "Domyślne",
+                "Przywrócić domyślne 5 klas (meteor, satelita, …)?",
+                parent=win,
+            ):
+                return
+            reset_classes_to_default()
+            refill()
+
+        btns = ttk.Frame(win, padding=(12, 8))
+        btns.pack(fill=tk.X)
+        ttk.Button(btns, text="Dodaj", command=add_row).pack(side=tk.LEFT)
+        ttk.Button(btns, text="Zmień zaznaczone", command=update_row).pack(
+            side=tk.LEFT, padx=4
+        )
+        ttk.Button(btns, text="Usuń", command=remove_row).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btns, text="↑", width=3, command=lambda: move(-1)).pack(
+            side=tk.LEFT, padx=(12, 2)
+        )
+        ttk.Button(btns, text="↓", width=3, command=lambda: move(1)).pack(side=tk.LEFT)
+        ttk.Button(btns, text="Domyślne klasy", command=restore_defaults).pack(
+            side=tk.LEFT, padx=(16, 0)
+        )
+        ttk.Button(btns, text="Anuluj", command=win.destroy).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="Zapisz", command=save_and_close).pack(
+            side=tk.RIGHT, padx=(0, 8)
+        )
+
+        win.protocol("WM_DELETE_WINDOW", win.destroy)
+        win.wait_window()
 
     # --- zoom / kontrast / blink --------------------------------------------
 
@@ -626,6 +839,388 @@ class LabelAppGui:
         win.protocol("WM_DELETE_WINDOW", win.destroy)
         win.wait_window()
 
+    def on_build_dataset_nights(self) -> None:
+        """Kreator: wybór wielu nocy → train / val / test."""
+        self._night_dataset_wizard()
+
+    def _night_dataset_wizard(self) -> None:
+        win = tk.Toplevel(self.root)
+        win.title("Zbiór z nocy — train / val / test")
+        win.transient(self.root)
+        win.grab_set()
+        win.minsize(980, 620)
+        win.geometry("1100x680")
+
+        parent_var = tk.StringVar(value="")
+        dest_var = tk.StringVar(value="")
+        mode_var = tk.StringVar(value="single")
+        empty_var = tk.BooleanVar(value=True)
+        yolo_var = tk.BooleanVar(value=True)
+        exclude_uid_var = tk.BooleanVar(value=True)
+        choose_var = tk.StringVar(value="manual")  # auto | manual
+        train_pct_var = tk.DoubleVar(value=70)
+        val_pct_var = tk.DoubleVar(value=15)
+        test_pct_var = tk.DoubleVar(value=15)
+        seed_var = tk.IntVar(value=42)
+        summary_var = tk.StringVar(
+            value="Wskaż folder nadrzędny (np. stacki_1m), potem wybierz tryb podziału."
+        )
+
+        nights: list[NightStats] = []
+        assign: dict[str, NightAssignment] = {}
+
+        bottom = ttk.Frame(win, padding=(12, 10))
+        bottom.pack(side=tk.BOTTOM, fill=tk.X)
+        body = ttk.Frame(win, padding=(12, 10))
+        body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        top = ttk.Frame(body)
+        top.pack(fill=tk.X)
+        ttk.Label(top, text="Folder z nocami:", width=16).pack(side=tk.LEFT)
+        ttk.Entry(top, textvariable=parent_var).pack(
+            side=tk.LEFT, fill=tk.X, expand=True, padx=6
+        )
+
+        class_cols = [cid for cid, _n, _k in CLASSES[:6]]
+        cols = ("night", "split", "reviewed", "empty", *class_cols)
+        tree = ttk.Treeview(
+            body,
+            columns=cols,
+            show="headings",
+            selectmode="extended",
+            height=18,
+        )
+        headings = {
+            "night": ("Noc", 210),
+            "split": ("Split", 70),
+            "reviewed": ("reviewed", 80),
+            "empty": ("empty", 70),
+            **{cid: (cid[:12], 70) for cid in class_cols},
+        }
+        for key, (title, width) in headings.items():
+            tree.heading(key, text=title)
+            tree.column(key, width=width, anchor=tk.CENTER if key != "night" else tk.W)
+
+        tree_frame = ttk.Frame(body)
+        tree_frame.pack(fill=tk.BOTH, expand=True, pady=(10, 6))
+        scroll_y = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=tree.yview)
+        tree.configure(yscrollcommand=scroll_y.set)
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll_y.pack(side=tk.RIGHT, fill=tk.Y)
+
+        def refresh_summary() -> None:
+            totals: dict[str, dict] = {
+                k: {"n": 0, "rev": 0, "empty": 0, "ev": {cid: 0 for cid in class_cols}}
+                for k in ("train", "val", "test", "skip")
+            }
+            for st in nights:
+                a = assign.get(st.name, "skip")
+                bucket = totals[a]
+                bucket["n"] += 1
+                bucket["rev"] += st.reviewed
+                bucket["empty"] += st.empty
+                for cid in class_cols:
+                    bucket["ev"][cid] += st.events.get(cid, 0)
+
+            def fmt(key: str) -> str:
+                b = totals[key]
+                series = "/".join(str(b["ev"][cid]) for cid in class_cols)
+                short = "/".join(cid[:3] for cid in class_cols)
+                return (
+                    f"{key}: {b['n']} nocy, {b['rev']} reviewed, {b['empty']} empty | "
+                    f"serie [{short}] = {series}"
+                )
+
+            summary_var.set(
+                f"{fmt('train')}\n{fmt('val')}\n{fmt('test')}\n"
+                f"skip: {totals['skip']['n']} nocy"
+            )
+
+        def refill_tree() -> None:
+            tree.delete(*tree.get_children())
+            for st in nights:
+                a = assign.get(st.name, "skip")
+                tree.insert(
+                    "",
+                    tk.END,
+                    iid=st.name,
+                    values=(
+                        st.name,
+                        a,
+                        st.reviewed,
+                        st.empty,
+                        *[st.events.get(cid, 0) for cid in class_cols],
+                    ),
+                )
+            refresh_summary()
+
+        def set_selected(split: NightAssignment) -> None:
+            sel = tree.selection()
+            if not sel:
+                messagebox.showinfo(
+                    "Wybór", "Zaznacz jedną lub więcej nocy na liście.", parent=win
+                )
+                return
+            for name in sel:
+                assign[name] = split
+            refill_tree()
+            for name in sel:
+                if tree.exists(name):
+                    tree.selection_add(name)
+
+        def apply_auto_split() -> None:
+            nonlocal assign
+            if not nights:
+                return
+            try:
+                rolled = random_night_assignments(
+                    nights,
+                    train_pct_var.get(),
+                    val_pct_var.get(),
+                    test_pct_var.get(),
+                    seed=int(seed_var.get()),
+                )
+            except ValueError as exc:
+                messagebox.showerror("Podział", str(exc), parent=win)
+                return
+            assign = {name: split for name, split in rolled.items()}
+            refill_tree()
+
+        def apply_manual_blank() -> None:
+            nonlocal assign
+            assign = {st.name: "skip" for st in nights}
+            refill_tree()
+
+        def on_choose_mode(*_a) -> None:
+            if not nights:
+                return
+            if choose_var.get() == "auto":
+                apply_auto_split()
+            else:
+                apply_manual_blank()
+
+        def load_parent(folder: Path) -> None:
+            nonlocal nights, assign
+            try:
+                folders = discover_night_folders(folder)
+            except OSError as exc:
+                messagebox.showerror("Błąd", str(exc), parent=win)
+                return
+            if not folders:
+                messagebox.showwarning(
+                    "Pusto",
+                    "Brak podfolderów z etykiety.json w tym katalogu.",
+                    parent=win,
+                )
+                return
+            loaded: list[NightStats] = []
+            for night_dir in folders:
+                try:
+                    loaded.append(load_night_stats(night_dir))
+                except (
+                    OSError,
+                    json.JSONDecodeError,
+                    KeyError,
+                    TypeError,
+                    ValueError,
+                ) as exc:
+                    messagebox.showerror(
+                        "Błąd etykiet",
+                        f"{night_dir.name}: {exc}",
+                        parent=win,
+                    )
+                    return
+            nights = loaded
+            parent_var.set(str(folder))
+            on_choose_mode()
+
+        def browse_parent() -> None:
+            chosen = filedialog.askdirectory(
+                parent=win, title="Folder nadrzędny z nocami (np. stacki_1m)"
+            )
+            if chosen:
+                load_parent(Path(chosen))
+
+        def all_to(split: NightAssignment) -> None:
+            for st in nights:
+                assign[st.name] = split
+            refill_tree()
+
+        ttk.Button(top, text="Wybierz…", command=browse_parent).pack(side=tk.LEFT)
+
+        choose_row = ttk.Frame(body)
+        choose_row.pack(fill=tk.X, pady=(8, 2))
+        ttk.Label(choose_row, text="Podział nocy:", font=("Segoe UI", 10, "bold")).pack(
+            side=tk.LEFT
+        )
+        ttk.Radiobutton(
+            choose_row,
+            text="Ręczny",
+            value="manual",
+            variable=choose_var,
+            command=on_choose_mode,
+        ).pack(side=tk.LEFT, padx=(10, 0))
+        ttk.Radiobutton(
+            choose_row,
+            text="Automatyczny (losowy ~70/15/15)",
+            value="auto",
+            variable=choose_var,
+            command=on_choose_mode,
+        ).pack(side=tk.LEFT, padx=(10, 0))
+
+        auto_row = ttk.Frame(body)
+        auto_row.pack(fill=tk.X, pady=(2, 4))
+        ttk.Label(auto_row, text="train%").pack(side=tk.LEFT)
+        ttk.Spinbox(
+            auto_row, from_=0, to=100, textvariable=train_pct_var, width=5
+        ).pack(side=tk.LEFT, padx=(4, 10))
+        ttk.Label(auto_row, text="val%").pack(side=tk.LEFT)
+        ttk.Spinbox(auto_row, from_=0, to=100, textvariable=val_pct_var, width=5).pack(
+            side=tk.LEFT, padx=(4, 10)
+        )
+        ttk.Label(auto_row, text="test%").pack(side=tk.LEFT)
+        ttk.Spinbox(auto_row, from_=0, to=100, textvariable=test_pct_var, width=5).pack(
+            side=tk.LEFT, padx=(4, 10)
+        )
+        ttk.Label(auto_row, text="seed").pack(side=tk.LEFT)
+        ttk.Spinbox(auto_row, from_=0, to=999999, textvariable=seed_var, width=8).pack(
+            side=tk.LEFT, padx=(4, 10)
+        )
+        ttk.Button(auto_row, text="Wylosuj ponownie", command=apply_auto_split).pack(
+            side=tk.LEFT
+        )
+
+        actions = ttk.Frame(body)
+        actions.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(actions, text="Zaznaczone →").pack(side=tk.LEFT)
+        ttk.Button(actions, text="train", command=lambda: set_selected("train")).pack(
+            side=tk.LEFT, padx=3
+        )
+        ttk.Button(actions, text="val", command=lambda: set_selected("val")).pack(
+            side=tk.LEFT, padx=3
+        )
+        ttk.Button(actions, text="test", command=lambda: set_selected("test")).pack(
+            side=tk.LEFT, padx=3
+        )
+        ttk.Button(actions, text="pomiń", command=lambda: set_selected("skip")).pack(
+            side=tk.LEFT, padx=3
+        )
+        ttk.Button(
+            actions, text="Wszystkie train", command=lambda: all_to("train")
+        ).pack(side=tk.LEFT, padx=(16, 3))
+        ttk.Button(
+            actions, text="Wszystkie pomiń", command=lambda: all_to("skip")
+        ).pack(side=tk.LEFT, padx=3)
+
+        opts = ttk.Frame(body)
+        opts.pack(fill=tk.X, pady=(4, 4))
+        ttk.Radiobutton(
+            opts, text="YOLO: single (zalecane)", value="single", variable=mode_var
+        ).pack(side=tk.LEFT)
+        ttk.Radiobutton(
+            opts, text="Triplet (folderowy)", value="triplet", variable=mode_var
+        ).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Checkbutton(opts, text="Puste (empty)", variable=empty_var).pack(
+            side=tk.LEFT, padx=(16, 0)
+        )
+        ttk.Checkbutton(opts, text="Format YOLO", variable=yolo_var).pack(
+            side=tk.LEFT, padx=(8, 0)
+        )
+        ttk.Checkbutton(
+            opts,
+            text="Pomiń niezidentyfikowane",
+            variable=exclude_uid_var,
+        ).pack(side=tk.LEFT, padx=(8, 0))
+
+        dest_row = ttk.Frame(body)
+        dest_row.pack(fill=tk.X, pady=(4, 4))
+        ttk.Label(dest_row, text="Folder docelowy:", width=16).pack(side=tk.LEFT)
+        ttk.Entry(dest_row, textvariable=dest_var).pack(
+            side=tk.LEFT, fill=tk.X, expand=True, padx=6
+        )
+
+        def browse_dest() -> None:
+            chosen = filedialog.askdirectory(parent=win, title="Folder docelowy zbioru")
+            if chosen:
+                dest_var.set(chosen)
+
+        ttk.Button(dest_row, text="Przeglądaj…", command=browse_dest).pack(side=tk.LEFT)
+
+        ttk.Label(body, textvariable=summary_var, justify=tk.LEFT).pack(
+            anchor=tk.W, pady=(6, 0)
+        )
+
+        def create_dataset() -> None:
+            if not nights:
+                messagebox.showwarning(
+                    "Noce", "Najpierw wskaż folder z nocami.", parent=win
+                )
+                return
+            dest = dest_var.get().strip()
+            if not dest:
+                messagebox.showwarning(
+                    "Folder", "Wskaż folder docelowy zbioru.", parent=win
+                )
+                return
+            mapping = {st.folder: assign.get(st.name, "skip") for st in nights}
+            if not any(v != "skip" for v in mapping.values()):
+                messagebox.showwarning(
+                    "Split",
+                    "Przypisz przynajmniej jedną noc do train/val/test.",
+                    parent=win,
+                )
+                return
+            exclude = {"niezidentyfikowane"} if exclude_uid_var.get() else set()
+            try:
+                manifest = self.logic.build_dataset_from_nights(
+                    Path(dest),
+                    mapping,  # type: ignore[arg-type]
+                    mode=mode_var.get(),  # type: ignore[arg-type]
+                    include_empty=bool(empty_var.get()),
+                    yolo_format=bool(yolo_var.get()),
+                    exclude_classes=exclude,
+                )
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Błąd", str(exc), parent=win)
+                return
+            counts = manifest["counts"]
+            nights_used = manifest.get("nights", {})
+            win.destroy()
+            messagebox.showinfo(
+                "Zbiór gotowy",
+                (
+                    f"Podział po nocach"
+                    f"{' + YOLO' if manifest.get('yolo_format') else ''}\n"
+                    f"train: {counts.get('train', 0)}  |  val: {counts.get('val', 0)}"
+                    f"  |  test: {counts.get('test', 0)}\n"
+                    f"Noce train: {len(nights_used.get('train', []))}, "
+                    f"val: {len(nights_used.get('val', []))}, "
+                    f"test: {len(nights_used.get('test', []))}\n"
+                    f"→ {dest}\n"
+                    f"(manifest.json w folderze)"
+                ),
+            )
+
+        ttk.Button(bottom, text="Anuluj", command=win.destroy).pack(side=tk.RIGHT)
+        ttk.Button(bottom, text="Utwórz zbiór", command=create_dataset).pack(
+            side=tk.RIGHT, padx=(0, 8)
+        )
+        ttk.Label(
+            bottom,
+            text="Zaznacz noce (Ctrl/Shift) → train/val/test, potem Utwórz zbiór.",
+        ).pack(side=tk.LEFT)
+
+        if self.logic.folder is not None:
+            maybe_parent = self.logic.folder.parent
+            try:
+                if discover_night_folders(maybe_parent):
+                    load_parent(maybe_parent)
+            except OSError:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", win.destroy)
+        win.wait_window()
+
     def on_class_change(self) -> None:
         self.logic.set_active_class(self.class_var.get())  # type: ignore[arg-type]
 
@@ -682,7 +1277,7 @@ class LabelAppGui:
             event.y,
             event.x,
             event.y,
-            outline=CLASS_COLORS[self.logic.active_class],
+            outline=CLASS_COLORS.get(self.logic.active_class, "#ffffff"),
             width=2,
         )
 

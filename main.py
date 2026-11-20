@@ -12,10 +12,11 @@ from __future__ import annotations
 import tkinter as tk
 
 from gui import LabelAppGui
-from logic import LabelAppLogic
+from logic import LabelAppLogic, load_settings
 
 
 def main() -> None:
+    load_settings()
     root = tk.Tk()
     logic = LabelAppLogic()
     LabelAppGui(root, logic)
