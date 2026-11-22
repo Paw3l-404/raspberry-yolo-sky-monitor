@@ -37,7 +37,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--camera",
         type=int,
         default=0,
-        help="Index kamery przy --live (domyślnie 0)",
+        help="Index kamery przy --live (domyślnie 0; USB/OpenCV)",
+    )
+    p.add_argument(
+        "--camera-backend",
+        choices=("auto", "opencv", "picamera2"),
+        default="auto",
+        help="Live: auto (OpenCV→Picamera2), opencv (USB), picamera2 (CSI na Pi)",
     )
     p.add_argument(
         "--save-recording",
@@ -71,6 +77,7 @@ def run_cli(args: argparse.Namespace) -> int:
         cfg = PipelineConfig(
             model_path=args.model,
             live_camera=args.camera,
+            camera_backend=args.camera_backend,
             save_recording=bool(args.save_recording),
             output_root=args.output,
             conf=args.conf,
