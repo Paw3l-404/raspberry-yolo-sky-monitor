@@ -46,6 +46,8 @@ class PipelineConfig:
     # dokładnie jedno z: source_path (plik/folder) albo live_camera
     source_path: Path | None = None
     live_camera: int | None = None  # np. 0 = /dev/video0 albo kamera USB
+    # auto | opencv | picamera2 — na Pi CSI (unicam) zwykle trzeba picamera2
+    camera_backend: str = "auto"
     save_recording: bool = False  # przy live zapisuj też surowe mp4
     output_root: Path = field(default_factory=lambda: OUTPUT_ROOT)
     frames_per_stack: int = FRAMES_PER_STACK
@@ -146,46 +148,54 @@ def crop_box(
 
 
 class FrameSource:
-    """Iterator klatek BGR: wideo / folder / kamera live."""
+    """Iterator klatek BGR: wideo / folder / kamera live (OpenCV albo Picamera2)."""
 
     def __init__(
         self,
         *,
         source_path: Path | None = None,
         camera_index: int | None = None,
+        camera_backend: str = "auto",
         stop_event: threading.Event | None = None,
         record_path: Path | None = None,
     ) -> None:
         self.stop_event = stop_event or threading.Event()
         self._cap: cv2.VideoCapture | None = None
+        self._picam2 = None
         self._writer: cv2.VideoWriter | None = None
         self._images: list[Path] = []
         self._index = 0
         self._live = camera_index is not None
+        self._record_path = record_path
 
         if camera_index is not None:
-            self._cap = cv2.VideoCapture(camera_index)
-            if not self._cap.isOpened():
-                raise OSError(
-                    f"Nie otwarto kamery index={camera_index}. "
-                    "Na Pi sprawdź /dev/video0 albo kabel USB."
+            backend = (camera_backend or "auto").lower().strip()
+            if backend not in {"auto", "opencv", "picamera2"}:
+                raise ValueError(
+                    "camera_backend: auto | opencv | picamera2"
                 )
-            if record_path is not None:
-                w = int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
-                h = int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
-                fps = float(self._cap.get(cv2.CAP_PROP_FPS) or 5.0)
-                if fps < 1:
-                    fps = 5.0
-                record_path.parent.mkdir(parents=True, exist_ok=True)
-                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-                self._writer = cv2.VideoWriter(
-                    str(record_path), fourcc, fps, (w, h)
-                )
-                if not self._writer.isOpened():
-                    self._writer = None
-                    raise OSError(f"Nie utworzono nagrania: {record_path}")
+            if backend == "picamera2":
+                self._open_picamera2(record_path)
+            elif backend == "opencv":
+                self._open_opencv_camera(camera_index, record_path)
+            else:
+                # auto: USB/OpenCV jeśli czyta klatki; inaczej CSI → Picamera2
+                try:
+                    self._open_opencv_camera(camera_index, record_path)
+                    ok, frame = self._cap.read() if self._cap else (False, None)
+                    if ok and frame is not None:
+                        if self._writer is not None:
+                            self._writer.write(frame)
+                        self._pending_frame = frame
+                        return
+                    self.close()
+                except OSError:
+                    self.close()
+                self._open_picamera2(record_path)
+            self._pending_frame = None
             return
 
+        self._pending_frame = None
         assert source_path is not None
         source_path = source_path.resolve()
         if source_path.is_file() and source_path.suffix.lower() in VIDEO_EXTS:
@@ -199,15 +209,75 @@ class FrameSource:
         else:
             raise OSError(f"Źródło musi być wideo lub folderem: {source_path}")
 
+    def _open_opencv_camera(
+        self, camera_index: int, record_path: Path | None
+    ) -> None:
+        self._cap = cv2.VideoCapture(camera_index)
+        if not self._cap.isOpened():
+            raise OSError(
+                f"Nie otwarto kamery index={camera_index}. "
+                "Na Pi CSI użyj --camera-backend picamera2 "
+                "(apt: python3-picamera2 + venv --system-site-packages)."
+            )
+        self._setup_writer_from_size(
+            record_path,
+            int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280),
+            int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720),
+            float(self._cap.get(cv2.CAP_PROP_FPS) or 5.0),
+        )
+
+    def _open_picamera2(self, record_path: Path | None) -> None:
+        try:
+            from picamera2 import Picamera2  # type: ignore
+        except ImportError as exc:
+            raise OSError(
+                "Brak picamera2. Na Raspberry Pi:\n"
+                "  sudo apt install -y python3-picamera2\n"
+                "  # venv musi widzieć pakiety systemowe:\n"
+                "  deactivate; rm -rf .venv\n"
+                "  python3 -m venv --system-site-packages .venv\n"
+                "  source .venv/bin/activate && pip install ..."
+            ) from exc
+        picam = Picamera2()
+        config = picam.create_preview_configuration(
+            main={"size": (1280, 720), "format": "RGB888"}
+        )
+        picam.configure(config)
+        picam.start()
+        time.sleep(0.3)
+        self._picam2 = picam
+        self._setup_writer_from_size(record_path, 1280, 720, 5.0)
+
+    def _setup_writer_from_size(
+        self,
+        record_path: Path | None,
+        w: int,
+        h: int,
+        fps: float,
+    ) -> None:
+        if record_path is None:
+            return
+        if fps < 1:
+            fps = 5.0
+        record_path.parent.mkdir(parents=True, exist_ok=True)
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        self._writer = cv2.VideoWriter(str(record_path), fourcc, fps, (w, h))
+        if not self._writer.isOpened():
+            self._writer = None
+            raise OSError(f"Nie utworzono nagrania: {record_path}")
+
     def __iter__(self) -> Iterator[np.ndarray]:
         return self
 
     def __next__(self) -> np.ndarray:
         if self._live:
+            if self._pending_frame is not None:
+                frame = self._pending_frame
+                self._pending_frame = None
+                return frame
             while not self.stop_event.is_set():
-                assert self._cap is not None
-                ok, frame = self._cap.read()
-                if ok and frame is not None:
+                frame = self._read_live_frame()
+                if frame is not None:
                     if self._writer is not None:
                         self._writer.write(frame)
                     return frame
@@ -231,10 +301,32 @@ class FrameSource:
             return self.__next__()
         return img
 
+    def _read_live_frame(self) -> np.ndarray | None:
+        if self._picam2 is not None:
+            rgb = self._picam2.capture_array()
+            if rgb is None:
+                return None
+            return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        if self._cap is not None:
+            ok, frame = self._cap.read()
+            if ok and frame is not None:
+                return frame
+        return None
+
     def close(self) -> None:
         if self._writer is not None:
             self._writer.release()
             self._writer = None
+        if self._picam2 is not None:
+            try:
+                self._picam2.stop()
+            except Exception:
+                pass
+            try:
+                self._picam2.close()
+            except Exception:
+                pass
+            self._picam2 = None
         if self._cap is not None:
             self._cap.release()
             self._cap = None
@@ -425,6 +517,7 @@ class SkyMonitorPipeline:
             source = FrameSource(
                 source_path=self.cfg.source_path,
                 camera_index=self.cfg.live_camera,
+                camera_backend=self.cfg.camera_backend,
                 stop_event=self._stop,
                 record_path=record_path,
             )
