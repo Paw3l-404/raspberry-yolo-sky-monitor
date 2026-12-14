@@ -1,5 +1,4 @@
-"""Buduje stacki max z filmów według schematu promotora:
-
+"""
 1) Grupuje klatki po N (domyślnie 6 → 6×5 s = 30 s) i liczy max.
 2) Łączy kolejne stacki w pary z nakładaniem: (1+2), (2+3), (3+4), ...
    Dzięki temu obiekt na granicy dwóch okien 30 s nie ginie.
