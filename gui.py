@@ -537,76 +537,12 @@ class LabelAppGui:
             messagebox.showinfo("Info", "Najpierw otwórz folder.")
             return
 
-        mode = self._ask_export_mode()
-        if mode is None:
-            return
-
         # Zawsze etykiety.json w folderze ze stackami — ten plik
         # open_folder() wczytuje automatycznie przy kolejnym otwarciu.
         folder = self.logic.folder or Path.cwd()
-        out = self.logic.save_labels(folder / "etykiety.json", mode=mode)
-        messagebox.showinfo(
-            "Zapisano",
-            f"Tryb: {mode}\nEtykiety → {out}",
-        )
+        out = self.logic.save_labels(folder / "etykiety.json")
+        messagebox.showinfo("Zapisano", f"Etykiety → {out}")
         self._update_status()
-
-    def _ask_export_mode(self) -> str | None:
-        """Okno: single vs triplet. None = anulowano."""
-        win = tk.Toplevel(self.root)
-        win.title("Tryb eksportu")
-        win.transient(self.root)
-        win.grab_set()
-        win.resizable(False, False)
-
-        choice: dict[str, str | None] = {"mode": None}
-        var = tk.StringVar(value="triplet")
-
-        ttk.Label(
-            win,
-            text="Pod jaki trening zapisać JSON?",
-            font=("Segoe UI", 10, "bold"),
-        ).pack(anchor=tk.W, padx=14, pady=(12, 6))
-
-        ttk.Radiobutton(
-            win,
-            text="Jedna klatka (single) — tylko current + boxy",
-            value="single",
-            variable=var,
-        ).pack(anchor=tk.W, padx=14, pady=2)
-        ttk.Radiobutton(
-            win,
-            text="Triplet (3 klatki) — dopisz prev_file / next_file do każdej pozycji",
-            value="triplet",
-            variable=var,
-        ).pack(anchor=tk.W, padx=14, pady=2)
-
-        ttk.Label(
-            win,
-            text=(
-                "Boxy zawsze dotyczą środkowej klatki (current).\n"
-                "W trybie triplet brzegi listy mają complete=false."
-            ),
-            justify=tk.LEFT,
-        ).pack(anchor=tk.W, padx=14, pady=(8, 4))
-
-        btns = ttk.Frame(win)
-        btns.pack(fill=tk.X, padx=14, pady=12)
-
-        def ok() -> None:
-            choice["mode"] = var.get()
-            win.destroy()
-
-        def cancel() -> None:
-            choice["mode"] = None
-            win.destroy()
-
-        ttk.Button(btns, text="Anuluj", command=cancel).pack(side=tk.RIGHT)
-        ttk.Button(btns, text="Dalej", command=ok).pack(side=tk.RIGHT, padx=(0, 8))
-
-        win.protocol("WM_DELETE_WINDOW", cancel)
-        win.wait_window()
-        return choice["mode"]
 
     def on_build_dataset(self) -> None:
         if not self.logic.files:
@@ -629,7 +565,6 @@ class LabelAppGui:
         win.minsize(480, 520)
         win.geometry("520x560")
 
-        mode_var = tk.StringVar(value="triplet")
         empty_var = tk.BooleanVar(value=True)
         yolo_var = tk.BooleanVar(value=True)
         train_var = tk.DoubleVar(value=70)
@@ -638,6 +573,11 @@ class LabelAppGui:
         seed_var = tk.IntVar(value=42)
         preview_var = tk.StringVar(value="")
         dest_var = tk.StringVar(value="")
+        # zaznaczone = pomiń przy eksporcie
+        exclude_vars: dict[str, tk.BooleanVar] = {
+            cid: tk.BooleanVar(value=(cid == "niezidentyfikowane"))
+            for cid, _n, _k in CLASSES
+        }
 
         # Dolny pasek przycisków — pack najpierw, żeby zawsze był widoczny
         bottom = ttk.Frame(win, padding=(14, 10))
@@ -646,18 +586,9 @@ class LabelAppGui:
         body = ttk.Frame(win, padding=(14, 12))
         body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
-        ttk.Label(body, text="1. Tryb próbek", font=("Segoe UI", 10, "bold")).pack(
+        ttk.Label(body, text="1. Próbki", font=("Segoe UI", 10, "bold")).pack(
             anchor=tk.W
         )
-        ttk.Radiobutton(
-            body, text="Jedna klatka (single)", value="single", variable=mode_var
-        ).pack(anchor=tk.W, pady=1)
-        ttk.Radiobutton(
-            body,
-            text="Triplet (prev + current + next)",
-            value="triplet",
-            variable=mode_var,
-        ).pack(anchor=tk.W, pady=1)
         ttk.Checkbutton(
             body,
             text="Uwzględnij klatki puste (negatywy)",
@@ -669,10 +600,14 @@ class LabelAppGui:
             variable=yolo_var,
         ).pack(anchor=tk.W, pady=(2, 2))
         ttk.Label(
-            body,
-            text="YOLO zapisuje tylko current (nawet przy wyborze triplet).",
-            foreground="#666",
-        ).pack(anchor=tk.W, pady=(0, 4))
+            body, text="Pomiń klasy przy eksporcie:", font=("Segoe UI", 9, "bold")
+        ).pack(anchor=tk.W, pady=(6, 2))
+        excl_row = ttk.Frame(body)
+        excl_row.pack(anchor=tk.W, fill=tk.X)
+        for cid, name, _k in CLASSES:
+            ttk.Checkbutton(
+                excl_row, text=name, variable=exclude_vars[cid]
+            ).pack(side=tk.LEFT, padx=(0, 10))
 
         ttk.Separator(body).pack(fill=tk.X, pady=8)
         ttk.Label(body, text="2. Podział procentowy", font=("Segoe UI", 10, "bold")).pack(
@@ -691,10 +626,10 @@ class LabelAppGui:
                 lab = pct_labels.get(key)
                 if lab is not None:
                     lab.configure(text=f"{int(round(var.get()))}%")
-            mode = mode_var.get()
+            exclude = {cid for cid, var in exclude_vars.items() if var.get()}
             samples = self.logic.collect_export_samples(
-                mode,  # type: ignore[arg-type]
                 include_empty=bool(empty_var.get()),
+                exclude_classes=exclude,
             )
             n = len(samples)
             try:
@@ -707,10 +642,7 @@ class LabelAppGui:
             s = int(round(train_var.get() + val_var.get() + test_var.get()))
             hint = ""
             if n == 0:
-                hint = (
-                    "\nBrak próbek — oznacz klatki (box lub Puste). "
-                    "Przy triplet potrzebne też sąsiedzi."
-                )
+                hint = "\nBrak próbek — oznacz klatki (box lub Puste)."
             preview_var.set(
                 f"Kandydujące próbki: {n}  →  train {nt} | val {nv} | test {nte}\n"
                 f"Suma suwaków: {s}% (przy tworzeniu normalizowana)"
@@ -773,8 +705,9 @@ class LabelAppGui:
             side=tk.LEFT, padx=(6, 0)
         )
 
-        mode_var.trace_add("write", lambda *_: update_preview())
         empty_var.trace_add("write", lambda *_: update_preview())
+        for _var in exclude_vars.values():
+            _var.trace_add("write", lambda *_: update_preview())
         update_preview()
 
         def create_dataset() -> None:
@@ -786,9 +719,10 @@ class LabelAppGui:
                     parent=win,
                 )
                 return
+            exclude = {cid for cid, var in exclude_vars.items() if var.get()}
             samples = self.logic.collect_export_samples(
-                mode_var.get(),  # type: ignore[arg-type]
                 include_empty=bool(empty_var.get()),
+                exclude_classes=exclude,
             )
             if not samples:
                 messagebox.showerror(
@@ -800,13 +734,13 @@ class LabelAppGui:
             try:
                 manifest = self.logic.build_dataset(
                     Path(dest),
-                    mode=mode_var.get(),  # type: ignore[arg-type]
                     train_pct=float(train_var.get()),
                     val_pct=float(val_var.get()),
                     test_pct=float(test_var.get()),
                     include_empty=bool(empty_var.get()),
                     seed=int(seed_var.get()),
                     yolo_format=bool(yolo_var.get()),
+                    exclude_classes=exclude,
                 )
             except ValueError as exc:
                 messagebox.showerror("Błąd", str(exc), parent=win)
@@ -853,10 +787,12 @@ class LabelAppGui:
 
         parent_var = tk.StringVar(value="")
         dest_var = tk.StringVar(value="")
-        mode_var = tk.StringVar(value="single")
         empty_var = tk.BooleanVar(value=True)
         yolo_var = tk.BooleanVar(value=True)
-        exclude_uid_var = tk.BooleanVar(value=True)
+        exclude_vars: dict[str, tk.BooleanVar] = {
+            cid: tk.BooleanVar(value=(cid == "niezidentyfikowane"))
+            for cid, _n, _k in CLASSES
+        }
         choose_var = tk.StringVar(value="manual")  # auto | manual
         train_pct_var = tk.DoubleVar(value=70)
         val_pct_var = tk.DoubleVar(value=15)
@@ -1114,23 +1050,20 @@ class LabelAppGui:
 
         opts = ttk.Frame(body)
         opts.pack(fill=tk.X, pady=(4, 4))
-        ttk.Radiobutton(
-            opts, text="YOLO: single (zalecane)", value="single", variable=mode_var
-        ).pack(side=tk.LEFT)
-        ttk.Radiobutton(
-            opts, text="Triplet (folderowy)", value="triplet", variable=mode_var
-        ).pack(side=tk.LEFT, padx=(8, 0))
         ttk.Checkbutton(opts, text="Puste (empty)", variable=empty_var).pack(
-            side=tk.LEFT, padx=(16, 0)
+            side=tk.LEFT
         )
         ttk.Checkbutton(opts, text="Format YOLO", variable=yolo_var).pack(
             side=tk.LEFT, padx=(8, 0)
         )
-        ttk.Checkbutton(
-            opts,
-            text="Pomiń niezidentyfikowane",
-            variable=exclude_uid_var,
-        ).pack(side=tk.LEFT, padx=(8, 0))
+
+        excl_frame = ttk.Frame(body)
+        excl_frame.pack(fill=tk.X, pady=(2, 2))
+        ttk.Label(excl_frame, text="Pomiń klasy:").pack(side=tk.LEFT)
+        for cid, name, _k in CLASSES:
+            ttk.Checkbutton(
+                excl_frame, text=name, variable=exclude_vars[cid]
+            ).pack(side=tk.LEFT, padx=(8, 0))
 
         dest_row = ttk.Frame(body)
         dest_row.pack(fill=tk.X, pady=(4, 4))
@@ -1170,12 +1103,11 @@ class LabelAppGui:
                     parent=win,
                 )
                 return
-            exclude = {"niezidentyfikowane"} if exclude_uid_var.get() else set()
+            exclude = {cid for cid, var in exclude_vars.items() if var.get()}
             try:
                 manifest = self.logic.build_dataset_from_nights(
                     Path(dest),
                     mapping,  # type: ignore[arg-type]
-                    mode=mode_var.get(),  # type: ignore[arg-type]
                     include_empty=bool(empty_var.get()),
                     yolo_format=bool(yolo_var.get()),
                     exclude_classes=exclude,
@@ -1352,7 +1284,7 @@ class LabelAppGui:
             f"{self.logic.index + 1}/{st['total']}  |  "
             f"status: {status}  |  boxy: {len(lab.boxes) if lab else 0}  |  "
             f"zoom ×{self._zoom:.2f}  |  "
-            f"triplet: {prev_n or '—'} | {cur_n} | {next_n or '—'}"
+            f"{prev_n or '—'} | {cur_n} | {next_n or '—'}"
         )
 
     def _enhance(self, img: Image.Image) -> Image.Image:

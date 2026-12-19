@@ -24,9 +24,6 @@ LabelClass = str
 
 FrameStatus = Literal["unreviewed", "reviewed", "empty"]
 
-# Tryb zapisu JSON pod późniejszy trening
-ExportMode = Literal["single", "triplet"]
-
 # Podział zbioru
 SplitName = Literal["train", "val", "test"]
 NightAssignment = Literal["train", "val", "test", "skip"]
@@ -559,47 +556,16 @@ class LabelAppLogic:
 
     # --- JSON ---------------------------------------------------------------
 
-    def neighbors_for(self, file_name: str) -> tuple[str | None, str | None]:
-        """Zwraca (prev, next) nazwy plików dla danej klatki w posortowanej liście."""
-        names = [p.name for p in self.files]
-        try:
-            i = names.index(file_name)
-        except ValueError:
-            return None, None
-        prev = names[i - 1] if i > 0 else None
-        nxt = names[i + 1] if i < len(names) - 1 else None
-        return prev, nxt
-
-    def save_labels(
-        self,
-        path: Path | None = None,
-        mode: ExportMode = "single",
-    ) -> Path:
-        """Zapisz etykiety.
-
-        mode='single'  — tylko bieżący plik + boxy (trening 1-klatkowy).
-        mode='triplet' — do każdej klatki dopisuje prev/next z kolejności folderu
-                         (trening 3-klatkowy); boxy nadal dotyczą current.
-        """
+    def save_labels(self, path: Path | None = None) -> Path:
+        """Zapisz etykiety jednej klatki: plik + boxy."""
         out = path or self.labels_path
         if out is None:
             raise ValueError("Brak ścieżki zapisu etykiet")
-        if mode == "triplet":
-            note = (
-                "Eksport TRIPLET: boxy dotyczą current. Pola prev_file / next_file "
-                "wiążą sąsiadów z tej samej sekwencji. Brak sąsiada → complete=false "
-                "(brzeg nocy / listy)."
-            )
-        else:
-            note = (
-                "Eksport SINGLE: jedna klatka + boxy. Sąsiedzi nie są zapisani — "
-                "pod trening 1-klatkowy."
-            )
         payload: dict = {
             "version": 2,
-            "export_mode": mode,
+            "export_mode": "single",
             "folder": str(self.folder) if self.folder else None,
-            "note": note,
+            "note": "Jedna klatka + boxy.",
             "classes": [
                 {"id": cid, "name": name, "shortcut": key}
                 for cid, name, key in CLASSES
@@ -610,27 +576,21 @@ class LabelAppLogic:
         for p in self.files:
             lab = self.labels.get(p.name, FrameLabel(file_name=p.name))
             seen.add(p.name)
-            payload["frames"].append(self._frame_dict(lab, mode))
+            payload["frames"].append(self._frame_dict(lab))
         for name, lab in self.labels.items():
             if name not in seen:
-                payload["frames"].append(self._frame_dict(lab, mode))
+                payload["frames"].append(self._frame_dict(lab))
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         self.labels_path = out
         return out
 
-    def _frame_dict(self, lab: FrameLabel, mode: ExportMode) -> dict:
-        entry: dict = {
+    def _frame_dict(self, lab: FrameLabel) -> dict:
+        return {
             "file_name": lab.file_name,
             "status": lab.status,
             "boxes": [asdict(b) for b in lab.boxes],
         }
-        if mode == "triplet":
-            prev, nxt = self.neighbors_for(lab.file_name)
-            entry["prev_file"] = prev
-            entry["next_file"] = nxt
-            entry["complete"] = prev is not None and nxt is not None
-        return entry
 
     def load_labels(self, path: Path) -> None:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -656,7 +616,7 @@ class LabelAppLogic:
         self.labels_path = path
 
     def triplet_names(self) -> tuple[str | None, str | None, str | None]:
-        """Nazwy plików (prev, current, next) — pod późniejszy eksport 3-klatkowy."""
+        """Nazwy plików (prev, current, next) do podglądu sąsiednich stacków."""
         cur = self.current_path()
         prev = self.prev_path()
         nxt = self.next_path()
@@ -674,12 +634,13 @@ class LabelAppLogic:
 
     def collect_export_samples(
         self,
-        mode: ExportMode,
         *,
         include_empty: bool = True,
         only_with_boxes: bool = False,
+        exclude_classes: set[str] | None = None,
     ) -> list[FrameLabel]:
         """Klatki kwalifikujące się do zbioru (jednostka podziału = current)."""
+        exclude_classes = exclude_classes or set()
         out: list[FrameLabel] = []
         for p in self.files:
             lab = self.labels.get(p.name)
@@ -689,12 +650,18 @@ class LabelAppLogic:
                 continue
             if lab.status == "empty" and not include_empty:
                 continue
-            if only_with_boxes and not lab.boxes:
+            boxes = filter_boxes(lab.boxes, exclude_classes=exclude_classes)
+            # reviewed tylko z wykluczonymi klasami → nie jako empty
+            if lab.status == "reviewed" and lab.boxes and not boxes:
                 continue
-            if mode == "triplet":
-                prev, nxt = self.neighbors_for(lab.file_name)
-                if prev is None or nxt is None:
-                    continue
+            if only_with_boxes and not boxes:
+                continue
+            if boxes != lab.boxes:
+                lab = FrameLabel(
+                    file_name=lab.file_name,
+                    status=lab.status,
+                    boxes=boxes,
+                )
             out.append(lab)
         return out
 
@@ -743,7 +710,6 @@ class LabelAppLogic:
     def build_dataset(
         self,
         dest: Path,
-        mode: ExportMode,
         train_pct: float,
         val_pct: float,
         test_pct: float,
@@ -752,24 +718,35 @@ class LabelAppLogic:
         only_with_boxes: bool = False,
         seed: int = 42,
         yolo_format: bool = False,
+        exclude_classes: set[str] | None = None,
     ) -> dict:
         """Skopiuj próbki do dest i zapisz manifest.
 
         yolo_format=False:
-          dest/{train,val,test}/<id>/{prev?,current,next?,label.json}
+          dest/{train,val,test}/<id>/{current,label.json}
         yolo_format=True (Ultralytics):
           dest/images/{train,val,test}/ + dest/labels/... + dest/data.yaml
-          (zawsze tylko current — YOLO nie bierze tripletów natywnie)
         """
         if not self.files or self.folder is None:
             raise ValueError("Najpierw otwórz folder ze stackami")
 
+        exclude_classes = exclude_classes or set()
+        export_classes = [
+            (cid, name, key)
+            for cid, name, key in CLASSES
+            if cid not in exclude_classes
+        ]
+        if not export_classes:
+            raise ValueError("Po wykluczeniu klas nie zostało nic do eksportu")
+
         samples = self.collect_export_samples(
-            mode, include_empty=include_empty, only_with_boxes=only_with_boxes
+            include_empty=include_empty,
+            only_with_boxes=only_with_boxes,
+            exclude_classes=exclude_classes,
         )
         if not samples:
             raise ValueError(
-                "Brak próbek do eksportu (oznacz reviewed/empty; przy triplet potrzebne sąsiedzi)."
+                "Brak próbek do eksportu (oznacz reviewed/empty)."
             )
 
         rng = random.Random(seed)
@@ -788,29 +765,28 @@ class LabelAppLogic:
         dest.mkdir(parents=True, exist_ok=True)
 
         if yolo_format:
-            written = self._write_yolo_dataset(dest, buckets, mode)
+            written = self._write_yolo_dataset(
+                dest, buckets, export_classes=export_classes
+            )
             note = (
-                "Format Ultralytics YOLO: images/ + labels/ (.txt cx cy w h) + data.yaml. "
-                "Eksportuje tylko current (nawet jeśli wybór próbek był triplet)."
+                "Format Ultralytics YOLO: images/ + labels/ (.txt cx cy w h) + data.yaml."
             )
         else:
-            written = self._write_sample_dataset(dest, buckets, mode)
-            note = (
-                "Podział losowy po próbkach (current). Przy triplet każda próbka ma "
-                "prev/current/next; boxy w label.json dotyczą current."
-            )
+            written = self._write_sample_dataset(dest, buckets)
+            note = "Podział losowy po próbkach. Każda próbka to jedna klatka."
 
         class_list = [
             {"id": cid, "name": name, "shortcut": key}
-            for cid, name, key in CLASSES
+            for cid, name, key in export_classes
         ]
         manifest = {
             "version": 1,
-            "export_mode": mode,
+            "export_mode": "single",
             "yolo_format": yolo_format,
             "source_folder": str(self.folder),
             "destination": str(dest),
             "seed": seed,
+            "exclude_classes": sorted(exclude_classes),
             "percentages": {
                 "train": train_pct,
                 "val": val_pct,
@@ -835,7 +811,6 @@ class LabelAppLogic:
         self,
         dest: Path,
         assignments: dict[Path, NightAssignment],
-        mode: ExportMode = "single",
         *,
         include_empty: bool = True,
         yolo_format: bool = True,
@@ -872,7 +847,6 @@ class LabelAppLogic:
             if not labels_path.is_file():
                 raise FileNotFoundError(f"Brak etykiety.json w {night_dir}")
             files = list_image_files(night_dir)
-            names = [p.name for p in files]
             labels = load_frame_labels(labels_path)
             used_nights[assign].append(night_dir.name)
 
@@ -884,13 +858,6 @@ class LabelAppLogic:
                     continue
                 if lab.status == "empty" and not include_empty:
                     continue
-                if mode == "triplet":
-                    try:
-                        i = names.index(p.name)
-                    except ValueError:
-                        continue
-                    if i <= 0 or i >= len(names) - 1:
-                        continue
                 boxes = filter_boxes(lab.boxes, exclude_classes=exclude_classes)
                 # puste po odfiltrowaniu klas zostają jako negatywy tylko jeśli
                 # status był empty albo reviewed bez innych boxów
@@ -926,12 +893,9 @@ class LabelAppLogic:
             )
         else:
             written = self._write_sample_dataset_multi(
-                dest, queued, mode=mode, export_classes=export_classes
+                dest, queued, export_classes=export_classes
             )
-            note = (
-                "Podział po nocach. Folderowy format próbek "
-                "(current + opcjonalnie prev/next)."
-            )
+            note = "Podział po nocach. Każda próbka to jedna klatka."
 
         class_list = [
             {"id": cid, "name": name, "shortcut": key}
@@ -940,7 +904,7 @@ class LabelAppLogic:
         manifest = {
             "version": 2,
             "split_by": "night",
-            "export_mode": mode,
+            "export_mode": "single",
             "yolo_format": yolo_format,
             "destination": str(dest),
             "nights": used_nights,
@@ -965,7 +929,6 @@ class LabelAppLogic:
         dest: Path,
         queued: dict[str, list[tuple[Path, FrameLabel]]],
         *,
-        mode: ExportMode,
         export_classes: list[ClassEntry],
     ) -> dict[str, list[str]]:
         _ = export_classes
@@ -988,33 +951,11 @@ class LabelAppLogic:
                     "sample_id": sample_id,
                     "split": split,
                     "night": night_dir.name,
-                    "export_mode": mode,
+                    "export_mode": "single",
                     "file_name": lab.file_name,
                     "status": lab.status,
                     "boxes": [asdict(b) for b in lab.boxes],
                 }
-                if mode == "triplet":
-                    files = list_image_files(night_dir)
-                    names = [p.name for p in files]
-                    try:
-                        i = names.index(lab.file_name)
-                    except ValueError:
-                        shutil.rmtree(sample_dir)
-                        continue
-                    if i <= 0 or i >= len(names) - 1:
-                        shutil.rmtree(sample_dir)
-                        continue
-                    prev_path = files[i - 1]
-                    next_path = files[i + 1]
-                    shutil.copy2(
-                        prev_path, sample_dir / f"prev{prev_path.suffix.lower()}"
-                    )
-                    shutil.copy2(
-                        next_path, sample_dir / f"next{next_path.suffix.lower()}"
-                    )
-                    label_payload["prev_file"] = prev_path.name
-                    label_payload["next_file"] = next_path.name
-                    label_payload["complete"] = True
                 (sample_dir / "label.json").write_text(
                     json.dumps(label_payload, indent=2, ensure_ascii=False),
                     encoding="utf-8",
@@ -1075,7 +1016,6 @@ class LabelAppLogic:
         self,
         dest: Path,
         buckets: dict[str, list[FrameLabel]],
-        mode: ExportMode,
     ) -> dict[str, list[str]]:
         written: dict[str, list[str]] = {"train": [], "val": [], "test": []}
         for split, labs in buckets.items():
@@ -1096,25 +1036,11 @@ class LabelAppLogic:
                 label_payload: dict = {
                     "sample_id": sample_id,
                     "split": split,
-                    "export_mode": mode,
+                    "export_mode": "single",
                     "file_name": lab.file_name,
                     "status": lab.status,
                     "boxes": [asdict(b) for b in lab.boxes],
                 }
-
-                if mode == "triplet":
-                    prev_name, next_name = self.neighbors_for(lab.file_name)
-                    assert prev_name and next_name
-                    prev_path = self.path_by_name(prev_name)
-                    next_path = self.path_by_name(next_name)
-                    if prev_path is None or next_path is None:
-                        shutil.rmtree(sample_dir)
-                        continue
-                    shutil.copy2(prev_path, sample_dir / f"prev{prev_path.suffix.lower()}")
-                    shutil.copy2(next_path, sample_dir / f"next{next_path.suffix.lower()}")
-                    label_payload["prev_file"] = prev_name
-                    label_payload["next_file"] = next_name
-                    label_payload["complete"] = True
 
                 (sample_dir / "label.json").write_text(
                     json.dumps(label_payload, indent=2, ensure_ascii=False),
@@ -1127,11 +1053,13 @@ class LabelAppLogic:
         self,
         dest: Path,
         buckets: dict[str, list[FrameLabel]],
-        mode: ExportMode,
+        *,
+        export_classes: list[ClassEntry] | None = None,
     ) -> dict[str, list[str]]:
         """Ultralytics layout: images/{split}/ + labels/{split}/*.txt + data.yaml."""
-        class_to_idx = {cid: i for i, (cid, _n, _k) in enumerate(CLASSES)}
-        names = [name for _cid, name, _k in CLASSES]
+        export_classes = export_classes or list(CLASSES)
+        class_to_idx = {cid: i for i, (cid, _n, _k) in enumerate(export_classes)}
+        names = [name for _cid, name, _k in export_classes]
         written: dict[str, list[str]] = {"train": [], "val": [], "test": []}
 
         for split, labs in buckets.items():
@@ -1174,10 +1102,5 @@ class LabelAppLogic:
         ]
         for i, name in enumerate(names):
             yaml_lines.append(f"  {i}: {name}")
-        if mode == "triplet":
-            yaml_lines.append(
-                "# note: sample selection may require triplet neighbors,"
-                " but images are current-only for YOLO"
-            )
         (dest / "data.yaml").write_text("\n".join(yaml_lines) + "\n", encoding="utf-8")
         return written
