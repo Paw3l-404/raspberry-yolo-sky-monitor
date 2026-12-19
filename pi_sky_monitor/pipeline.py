@@ -148,7 +148,11 @@ def crop_box(
 
 
 class FrameSource:
-    """Iterator klatek BGR: wideo / folder / kamera live (OpenCV albo Picamera2)."""
+    """Iterator klatek BGR: wideo / folder / kamera live (OpenCV albo Picamera2).
+
+    W live osobny wątek ciągle czyta kamerę i trzyma tylko najnowszą klatkę.
+    Dzięki temu długa detekcja YOLO nie zapycha bufora kamery.
+    """
 
     def __init__(
         self,
@@ -167,6 +171,12 @@ class FrameSource:
         self._index = 0
         self._live = camera_index is not None
         self._record_path = record_path
+        self._lock = threading.Lock()
+        self._latest: np.ndarray | None = None
+        self._seq = 0
+        self._last_seq = 0
+        self._grabber: threading.Thread | None = None
+        self._grabber_error: BaseException | None = None
 
         if camera_index is not None:
             backend = (camera_backend or "auto").lower().strip()
@@ -183,19 +193,15 @@ class FrameSource:
                 try:
                     self._open_opencv_camera(camera_index, record_path)
                     ok, frame = self._cap.read() if self._cap else (False, None)
-                    if ok and frame is not None:
-                        if self._writer is not None:
-                            self._writer.write(frame)
-                        self._pending_frame = frame
-                        return
-                    self.close()
+                    if not (ok and frame is not None):
+                        self._release_devices()
+                        self._open_picamera2(record_path)
                 except OSError:
-                    self.close()
-                self._open_picamera2(record_path)
-            self._pending_frame = None
+                    self._release_devices()
+                    self._open_picamera2(record_path)
+            self._start_grabber()
             return
 
-        self._pending_frame = None
         assert source_path is not None
         source_path = source_path.resolve()
         if source_path.is_file() and source_path.suffix.lower() in VIDEO_EXTS:
@@ -239,14 +245,25 @@ class FrameSource:
                 "  source .venv/bin/activate && pip install ..."
             ) from exc
         picam = Picamera2()
-        config = picam.create_preview_configuration(
-            main={"size": (1280, 720), "format": "RGB888"}
+        # Te same parametry co nocne nagranie:
+        # rpicam-vid --width 1920 --height 1080 --gain 30 --shutter 5000000 --framerate 0
+        frame_us = 5_000_000
+        config = picam.create_video_configuration(
+            main={"size": (1920, 1080), "format": "RGB888"}
         )
         picam.configure(config)
+        picam.set_controls(
+            {
+                "AeEnable": False,
+                "ExposureTime": frame_us,
+                "AnalogueGain": 30.0,
+                "FrameDurationLimits": (frame_us, frame_us),
+            }
+        )
         picam.start()
         time.sleep(0.3)
         self._picam2 = picam
-        self._setup_writer_from_size(record_path, 1280, 720, 5.0)
+        self._setup_writer_from_size(record_path, 1920, 1080, 1.0 / 5.0)
 
     def _setup_writer_from_size(
         self,
@@ -257,7 +274,7 @@ class FrameSource:
     ) -> None:
         if record_path is None:
             return
-        if fps < 1:
+        if fps <= 0:
             fps = 5.0
         record_path.parent.mkdir(parents=True, exist_ok=True)
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
@@ -266,22 +283,43 @@ class FrameSource:
             self._writer = None
             raise OSError(f"Nie utworzono nagrania: {record_path}")
 
+    def _start_grabber(self) -> None:
+        self._grabber = threading.Thread(
+            target=self._grab_loop, name="camera-grabber", daemon=True
+        )
+        self._grabber.start()
+
+    def _grab_loop(self) -> None:
+        try:
+            while not self.stop_event.is_set():
+                frame = self._read_live_frame()
+                if frame is None:
+                    time.sleep(0.01)
+                    continue
+                if self._writer is not None:
+                    self._writer.write(frame)
+                with self._lock:
+                    self._latest = frame
+                    self._seq += 1
+        except BaseException as exc:  # noqa: BLE001 — przekaż do __next__
+            self._grabber_error = exc
+            self.stop_event.set()
+
     def __iter__(self) -> Iterator[np.ndarray]:
         return self
 
     def __next__(self) -> np.ndarray:
         if self._live:
-            if self._pending_frame is not None:
-                frame = self._pending_frame
-                self._pending_frame = None
-                return frame
             while not self.stop_event.is_set():
-                frame = self._read_live_frame()
-                if frame is not None:
-                    if self._writer is not None:
-                        self._writer.write(frame)
-                    return frame
-                time.sleep(0.02)
+                if self._grabber_error is not None:
+                    raise RuntimeError(
+                        f"Błąd wątku kamery: {self._grabber_error}"
+                    ) from self._grabber_error
+                with self._lock:
+                    if self._seq > self._last_seq and self._latest is not None:
+                        self._last_seq = self._seq
+                        return self._latest.copy()
+                time.sleep(0.01)
             self.close()
             raise StopIteration
 
@@ -313,7 +351,7 @@ class FrameSource:
                 return frame
         return None
 
-    def close(self) -> None:
+    def _release_devices(self) -> None:
         if self._writer is not None:
             self._writer.release()
             self._writer = None
@@ -331,6 +369,13 @@ class FrameSource:
             self._cap.release()
             self._cap = None
 
+    def close(self) -> None:
+        self.stop_event.set()
+        if self._grabber is not None and self._grabber.is_alive():
+            self._grabber.join(timeout=2.0)
+        self._grabber = None
+        self._release_devices()
+
 
 class SkyMonitorPipeline:
     def __init__(
@@ -346,6 +391,7 @@ class SkyMonitorPipeline:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._model = None
+        self._detect_ms: list[float] = []
 
     @property
     def running(self) -> bool:
@@ -491,11 +537,27 @@ class SkyMonitorPipeline:
         )
         path = day_dirs["stacks"] / name
         save_jpeg(path, unit)
+        t0 = time.perf_counter()
         found = self._detect_stack(unit, path, day_dirs, session)
-        self._emit(f"Stack {name}: detekcji={found}")
+        ms = (time.perf_counter() - t0) * 1000
+        self._detect_ms.append(ms)
+        self._emit(f"Stack {name}: detekcji={found}, czas detekcji={ms:.0f} ms")
+
+    def _timing_summary(self) -> str:
+        # pierwszy stack zawiera rozgrzewkę modelu, więc nie wchodzi do średniej
+        times = self._detect_ms[1:] or self._detect_ms
+        if not times:
+            return ""
+        s = sorted(times)
+        return (
+            f" Czas detekcji na stack (imgsz={self.cfg.imgsz}): "
+            f"średnio {sum(s) / len(s):.0f} ms, mediana {s[len(s) // 2]:.0f} ms, "
+            f"min {s[0]:.0f} ms, max {s[-1]:.0f} ms (pierwszy stack: {self._detect_ms[0]:.0f} ms)."
+        )
 
     def _run(self) -> None:
         try:
+            self._detect_ms = []
             self._model = self._load_model()
             session = session_tag(self.cfg)
             day = datetime.now().strftime("%Y-%m-%d")
@@ -534,7 +596,7 @@ class SkyMonitorPipeline:
                         break
                     buf.append(frame)
                     frame_i += 1
-                    if frame_i == 1 or frame_i % 30 == 0:
+                    if frame_i == 1 or frame_i % n == 0:
                         self._emit(f"Klatka {frame_i}…")
                     if len(buf) < n:
                         continue
@@ -543,6 +605,9 @@ class SkyMonitorPipeline:
                     end = frame_i - 1
                     unit = max_stack(buf)
                     unit_stacks.append((unit, start, end))
+                    # do par wystarczą 2 ostatnie; reszta tylko zjada RAM na długim filmie
+                    if len(unit_stacks) > 2:
+                        unit_stacks = unit_stacks[-2:]
                     buf = []
 
                     if not self.cfg.make_pairs:
@@ -578,6 +643,7 @@ class SkyMonitorPipeline:
             extra = f" Nagranie: {record_path}" if record_path else ""
             self._emit(
                 f"Koniec. Stacków: {unit_id}. Wyniki: {day_dirs['root']}.{extra}"
+                f"{self._timing_summary()}"
             )
         except Exception as exc:  # noqa: BLE001
             self._emit(f"BŁĄD: {exc}")

@@ -14,7 +14,7 @@ import signal
 import sys
 from pathlib import Path
 
-from config import CONF, DEFAULT_MODEL, IMGSZ, OUTPUT_ROOT
+from config import CONF, DEFAULT_MODEL, FRAMES_PER_STACK, IMGSZ, OUTPUT_ROOT
 from pipeline import PipelineConfig, SkyMonitorPipeline
 
 
@@ -65,6 +65,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--conf", type=float, default=CONF)
     p.add_argument("--imgsz", type=int, default=IMGSZ)
     p.add_argument(
+        "--n",
+        type=int,
+        default=FRAMES_PER_STACK,
+        help=(
+            f"Klatek na stack bazowy (domyślnie {FRAMES_PER_STACK} dla ekspozycji 5 s; "
+            "dla 15 s użyj 2), para = 2×n ≈ 1 min"
+        ),
+    )
+    p.add_argument(
         "--gui",
         action="store_true",
         help="Opcjonalne okno tkinter (nie używaj przez zwykłe SSH)",
@@ -80,6 +89,7 @@ def run_cli(args: argparse.Namespace) -> int:
             camera_backend=args.camera_backend,
             save_recording=bool(args.save_recording),
             output_root=args.output,
+            frames_per_stack=args.n,
             conf=args.conf,
             imgsz=args.imgsz,
         )
@@ -88,6 +98,7 @@ def run_cli(args: argparse.Namespace) -> int:
             model_path=args.model,
             source_path=args.source,
             output_root=args.output,
+            frames_per_stack=args.n,
             conf=args.conf,
             imgsz=args.imgsz,
         )

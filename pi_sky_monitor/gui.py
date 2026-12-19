@@ -13,7 +13,7 @@ from pipeline import PipelineConfig, SkyMonitorPipeline
 class MonitorGui:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("Sky Monitor — opcjonalne GUI")
+        self.root.title("Sky Monitor")
         self.root.geometry("820x560")
         self.root.minsize(720, 480)
 
@@ -25,7 +25,6 @@ class MonitorGui:
         self.output_var = tk.StringVar(value=str(OUTPUT_ROOT))
         self.conf_var = tk.DoubleVar(value=CONF)
         self.imgsz_var = tk.IntVar(value=IMGSZ)
-        self.status_var = tk.StringVar(value="Gotowy. (Na Pi przez SSH lepiej CLI)")
         self.pipeline: SkyMonitorPipeline | None = None
 
         self._build()
@@ -99,9 +98,7 @@ class MonitorGui:
         self.stop_btn = ttk.Button(btns, text="Stop", command=self.on_stop, state=tk.DISABLED)
         self.stop_btn.pack(side=tk.LEFT, padx=8)
 
-        ttk.Label(frm, textvariable=self.status_var).grid(
-            row=10, column=0, columnspan=4, sticky=tk.W, pady=(8, 2)
-        )
+
 
         ttk.Label(frm, text="Log").grid(row=11, column=0, sticky=tk.W)
         self.log = tk.Text(frm, height=12, wrap=tk.WORD)
@@ -118,7 +115,7 @@ class MonitorGui:
     def _append_log(self, msg: str) -> None:
         self.log.insert(tk.END, msg + "\n")
         self.log.see(tk.END)
-        self.status_var.set(msg)
+
 
     def _on_status(self, msg: str) -> None:
         self.root.after(0, lambda: self._append_log(msg))

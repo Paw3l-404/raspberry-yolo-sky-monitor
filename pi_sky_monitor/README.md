@@ -48,11 +48,20 @@ pip install -r requirements.txt
 # offline
 python main.py --source ~/nagrania/niebo.mp4 --model weights/best.pt
 
-# live z kamery
-python main.py --live --camera 0 --model weights/best.pt --save-recording
+# live — kamera CSI (ribbon) na Pi:
+python main.py --live --camera-backend picamera2 --model weights/best.pt --save-recording
 ```
 
-Na Pi kamera to zwykle `--camera 0` (`/dev/video0`). Jeśli nie działa: `ls /dev/video*`.
+Na Pi masz **CSI (unicam `/dev/video0`)** — zwykłe OpenCV często otwiera urządzenie, ale **nie czyta klatek**. Użyj Picamera2:
+
+```bash
+sudo apt install -y python3-picamera2
+# venv musi widzieć pakiety systemowe (albo zrób nowy):
+python3 -m venv --system-site-packages .venv
+source .venv/bin/activate
+```
+
+USB webcam: `--camera-backend opencv --camera 0`.
 
 ## Parametry
 
